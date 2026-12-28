@@ -3,27 +3,39 @@ from __future__ import annotations
 
 import logging
 
+import voluptuous as vol
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import WuQuAuthError, WuQuClient, WuQuWsListener
-from .const import CONF_FAMILY_ID, DOMAIN
+from .const import CONF_FAMILY_ID, DOMAIN, PROP_DO_FEED
 from .coordinator import WuQuCoordinator
+from .video import WuQuMotorView, WuQuStatusView, WuQuVideoView
 
 _LOGGER = logging.getLogger(__name__)
 
-from .video import WuQuMotorView, WuQuStatusView, WuQuVideoView
+PLATFORMS = [
+    Platform.BUTTON,
+    Platform.SWITCH,
+    Platform.SELECT,
+    Platform.NUMBER,
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.CAMERA,
+]
 
-PLATFORMS = [Platform.SWITCH, Platform.SELECT, Platform.NUMBER, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CAMERA]
+FEED_SCHEMA = vol.Schema({
+    vol.Optional("device_id"): str,
+    vol.Optional("portions", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=255)),
+})
 
 
 async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
     session = async_get_clientsession(hass)
     client = WuQuClient(session)
     try:
-        # 每次启动全新登录（SIG 引导+登录共 5 个请求，成本低且 token 不过期问题）
         await client.async_login(entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD])
     except WuQuAuthError as err:
         raise ConfigEntryAuthFailed from err
@@ -39,7 +51,6 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
         "listener": listener,
     }
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-    # 后台任务必须用 background_task，否则 bootstrap 会等待它导致启动完成信号被卡（supervisor API 502）
     ws_task = hass.async_create_background_task(listener.run(session), "wuqu_zhilian_ws")
     entry.async_on_unload(lambda: listener.stop())
     hass.data[DOMAIN][entry.entry_id]["ws_task"] = ws_task
@@ -47,6 +58,26 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
     hass.http.register_view(WuQuVideoView(hass))
     hass.http.register_view(WuQuMotorView(hass))
     hass.http.register_view(WuQuStatusView(hass))
+
+    if not hass.services.has_service(DOMAIN, "feed"):
+        async def _async_feed(call):
+            portions = call.data.get("portions", 1)
+            target = call.data.get("device_id")
+            for eid, data in list(hass.data.get(DOMAIN, {}).items()):
+                if not isinstance(data, dict) or "coordinator" not in data:
+                    continue
+                for did, item in data["coordinator"].data.items():
+                    if target and did != target:
+                        continue
+                    supported = item.get("supported_props") or set(item.get("properties", {}))
+                    if PROP_DO_FEED in supported:
+                        dev = item["device"]
+                        await data["listener"].send_control(
+                            str(dev.get("productId") or ""), did, {PROP_DO_FEED: portions}
+                        )
+                        data["coordinator"].notify_command_sent()
+
+        hass.services.async_register(DOMAIN, "feed", _async_feed, schema=FEED_SCHEMA)
     return True
 
 

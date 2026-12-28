@@ -1,0 +1,19 @@
+feed:
+  name: 立即加餐
+  description: 向喂食器下发立即出粮指令
+  fields:
+    device_id:
+      name: 设备 ID
+      description: 可选，指定目标设备 ID；不填则对所有喂食器生效
+      example: "<device_id>"
+      selector:
+        text: {}
+    portions:
+      name: 份数
+      description: 出粮份数，1-255
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: box

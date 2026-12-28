@@ -1,12 +1,12 @@
-"""传感器平台：电量/喂食份数等数值属性"""
+"""Sensor platform."""
 from __future__ import annotations
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
-    StateType,
 )
 from homeassistant.const import PERCENTAGE, SIGNAL_STRENGTH_DECIBELS
+from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, NUMERIC_SENSOR_PROPS

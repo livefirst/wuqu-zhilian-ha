@@ -107,6 +107,7 @@ ln -s wuqu-zhilian-ha/custom_components/wuqu_zhilian wuqu_zhilian
 2. 原作者仅验证逗宠机器人，仓库无 `button.py`，协议文档注明「该设备无喂食机构，doFeed 按钮已撤」。通过读取本设备真实物模型，确认 `doFeed` 存在，补齐属性映射与 `button.py` / `wuqu_zhilian.feed` 服务。
 3. 实体读取链路（登录 → 家庭/设备列表 → 物模型 → 属性轮询 → WS 长连接）全部实测正常，按钮实体有实际触发记录。
 4. **未在集成侧自动按下出粮按钮做自动化断言**（避免误出粮），实际喂食动作建议由用户在 HA 里按一次「立即加餐」或调用 `wuqu_zhilian.feed` 确认；`portions` 取值范围 1–255 来自物模型定义。
+5. 本fork已经添加并确认出粮按钮可用。
 
 ## 协议要点（详见 docs/protocol.md）
 

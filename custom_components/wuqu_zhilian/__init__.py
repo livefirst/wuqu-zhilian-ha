@@ -40,6 +40,16 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
     except WuQuAuthError as err:
         raise ConfigEntryAuthFailed from err
 
+    # 2026-12-30 修复（30031 自愈）：保存凭据并注册重认证回调，
+    # 供 api.py 在 SIG 密钥失效（code=30031）时自动重新登录恢复。
+    client.set_credentials(entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD])
+
+    async def _reauth() -> None:
+        await client.async_login(entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD])
+        _LOGGER.info("物趣智联凭据已自动恢复（30031 自愈）")
+
+    client.set_reauth_callback(_reauth)
+
     coordinator = WuQuCoordinator(hass, client, entry.data[CONF_FAMILY_ID])
     await coordinator.async_config_entry_first_refresh()
 

@@ -9,6 +9,12 @@
 - 属性：POST userDevice/properties/latest {deviceId, productId} → [{property, value,...}]
 - 控制：WS WRITE_PROPERTY（HTTP reportProperty 仅受理不生效）
 - WS token：POST /user/token/websocketToken {"expires_in":"86400"} + client-id 头
+
+2026-12-30 修复（30031 自愈）：
+- 服务器吊销/过期 SIG 密钥后返回 code=30031，原实现无恢复逻辑导致设备持续离线
+- WuQuApiError 增加 code 属性；_post 检测到 30031 时自动重新协商（SIG 引导+重新登录）并重试一次
+- WuQuClient 支持 set_credentials()/set_reauth_callback()，由集成入口注入凭据与恢复闭包
+- WS 循环获取 token 失败时同样触发恢复重试
 """
 from __future__ import annotations
 
@@ -60,7 +66,11 @@ class WuQuAuthError(Exception):
 
 
 class WuQuApiError(Exception):
-    """业务错误"""
+    """业务错误（携带服务器返回的 code，便于上层识别 30031 等可恢复错误）"""
+
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _rsa_encrypt(text: str, public_key: str) -> str:
@@ -84,6 +94,20 @@ class WuQuClient:
         self.sig_uid = ""
         self.sig_secret = ""
         self.time_offset = 0  # 秒
+        # 凭据与自愈恢复（30031 密钥失效场景，由集成入口注入）
+        self._username = ""
+        self._password = ""
+        self._reauth_callback = None
+        self._reauth_lock = asyncio.Lock()
+
+    def set_credentials(self, username: str, password: str) -> None:
+        """保存登录凭据，供凭据失效时自动重新登录"""
+        self._username = username
+        self._password = password
+
+    def set_reauth_callback(self, callback) -> None:
+        """注入凭据恢复回调（重新 SIG 引导 + 登录），30031 等错误时由客户端调用"""
+        self._reauth_callback = callback
 
     def _headers(self, extra: dict | None = None) -> dict:
         h = {**BASE_HEADERS, "token": self.token}
@@ -105,31 +129,59 @@ class WuQuClient:
         return {"random": random_hex, "timestamp": str(ts), "uid": self.sig_uid,
                 "apiVersion": API_VERSION, "sig": sig}
 
+    async def ensure_credentials(self) -> None:
+        """确保凭据有效（带锁防并发）：密钥缺失或已失效时重新协商并登录"""
+        if self._reauth_callback is None or not self._username:
+            return
+        async with self._reauth_lock:
+            try:
+                await self._reauth_callback()
+                _LOGGER.info("物趣智联凭据已自动恢复")
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("物趣智联凭据恢复失败: %s", err)
+                raise
+
     async def _post(self, url: str, payload: dict | None = None, extra_headers: dict | None = None) -> object:
+        """POST 请求；code=30031（SIG 密钥不存在/已过期）时自动恢复凭据并重试一次"""
         if payload:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         else:
             body = b""
-        headers = self._headers(extra_headers) | self._sig_headers(body) | {"Content-Type": "application/json"}
-        async with self._session.post(url, data=body, headers=headers,
-                                      timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            text = await resp.text()
-            try:
-                envelope = json.loads(text)
-            except ValueError as err:
-                raise WuQuApiError(f"{url} 非JSON响应: {text[:120]}") from err
-        code = envelope.get("code")
-        if code != 0:
+        last_err: Exception | None = None
+        for attempt in (1, 2):
+            headers = self._headers(extra_headers) | self._sig_headers(body) | {"Content-Type": "application/json"}
+            async with self._session.post(url, data=body, headers=headers,
+                                          timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                text = await resp.text()
+                try:
+                    envelope = json.loads(text)
+                except ValueError as err:
+                    raise WuQuApiError(f"{url} 非JSON响应: {text[:120]}") from err
+            code = envelope.get("code")
+            if code == 0:
+                return envelope.get("data")
             msg = f"{url} code={code} msg={envelope.get('message')}"
             if code in (34,):
                 raise WuQuAuthError(msg)
-            raise WuQuApiError(msg)
-        return envelope.get("data")
+            if code == 30031 and self._reauth_callback is not None and attempt == 1:
+                # SIG 密钥不存在或已过期：重新协商凭据后重试一次
+                _LOGGER.warning("物趣智联 SIG 密钥失效（30031），尝试自动恢复: %s", url)
+                await self.ensure_credentials()
+                continue
+            err = WuQuApiError(msg, code=code)
+            last_err = err
+            raise err
+        # 循环内未 return/raise 时兜底（理论不可达）
+        raise last_err or WuQuApiError(f"{url} 请求失败")
 
     # ---------- SIG 引导 ----------
     async def async_sig_bootstrap(self) -> None:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+        # 旧密钥可能已被服务器吊销：先清空，确保重新协商
+        self.sig_uid = ""
+        self.sig_secret = ""
 
         t = await self._post(API_ROOT + "user/go/app/sign/system/time")
         server_sec = int(str(t).strip())
@@ -263,6 +315,13 @@ class WuQuWsListener:
                 raise
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("物趣智联 WS 断开: %s，%ds 后重连", err, backoff)
+                # 凭据失效（如 SIG 密钥被服务器吊销）时尝试恢复，避免 WS 无限空转
+                if self._client._reauth_callback is not None and self._client._username:
+                    try:
+                        await self._client.ensure_credentials()
+                        _LOGGER.info("物趣智联 WS 凭据恢复后重连")
+                    except Exception as err2:  # noqa: BLE001
+                        _LOGGER.warning("物趣智联 WS 凭据恢复失败: %s", err2)
             self._ws = None
             try:
                 await asyncio.wait_for(self._stop.wait(), backoff)
@@ -286,4 +345,3 @@ class WuQuWsListener:
         device_id = payload.get("deviceId")
         if device_id and self._on_update:
             self._on_update(str(device_id), payload)
-
